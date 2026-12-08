@@ -43,3 +43,7 @@ DanmuKitMacExample/xcuserdata/
 DanmuKitMacExample/*.xccheckout
 
 .idea
+
+# SwiftPM
+.build/
+.swiftpm/
