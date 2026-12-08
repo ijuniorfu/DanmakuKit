@@ -19,6 +19,9 @@ open class DanmakuCell: PlatformView {
     
     var animationBeginTime: TimeInterval = 0
 
+    /// Raised each time the cell is shot, so the end of an animation from an earlier shot (a reused cell's) is ignored.
+    var shotGeneration = 0
+
     #if canImport(UIKit)
     public override class var layerClass: AnyClass {
         return DanmakuAsyncLayer.self
@@ -57,6 +60,18 @@ open class DanmakuCell: PlatformView {
     ///   - isCancelled: Whether drawing is cancelled
     open func displaying(_ context: CGContext, _ size: CGSize, _ isCancelled: Bool) {}
     
+    /// The bitmap `model` is drawn into. Called on the main thread at each drawing.
+    open func bitmapFormat(for model: DanmakuCellModel?) -> DanmakuBitmapFormat { .standard }
+
+    /// Overriding this method to draw danmaku from `model`, the cell's model when the drawing began: it runs on a
+    /// drawing queue, where `self.model` may already be another one (a reused cell). Calls `displaying(_:_:_:)` by default.
+    open func displaying(_ context: CGContext, _ size: CGSize, model: DanmakuCellModel?, isCancelled: () -> Bool) {
+        displaying(context, size, isCancelled())
+    }
+
+    /// The image drawn for `model`, changed on the drawing queue before it is shown. Returns it unchanged by default.
+    open func finishDisplaying(_ image: CGImage, model: DanmakuCellModel?) -> CGImage { image }
+
     /// Overriding this method, you can get the timing after the content rendering.
     /// - Parameter finished: False if draw is cancelled
     open func didDisplay(_ finished: Bool) {}
@@ -118,9 +133,15 @@ extension DanmakuCell {
             strongSelf.willDisplay()
         }
         
-        layer.displaying = { [weak self] (context, size, isCancelled) in
-            guard let strongSelf = self else { return }
-            strongSelf.displaying(context, size, isCancelled())
+        layer.makeDisplayTask = { [weak self] in
+            guard let strongSelf = self else { return nil }
+            let model = strongSelf.model
+            return DanmakuDisplayTask(
+                format: strongSelf.bitmapFormat(for: model),
+                draw: { context, size, isCancelled in
+                    strongSelf.displaying(context, size, model: model, isCancelled: isCancelled)
+                },
+                finish: { strongSelf.finishDisplaying($0, model: model) })
         }
         
         layer.didDisplay = { [weak self] (_, finished) in

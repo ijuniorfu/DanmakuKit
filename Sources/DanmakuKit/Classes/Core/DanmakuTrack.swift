@@ -59,6 +59,7 @@ protocol DanmakuTrack {
 let FLOATING_ANIMATION_KEY = "FLOATING_ANIMATION_KEY"
 let TOP_ANIMATION_KEY = "TOP_ANIMATION_KEY"
 let DANMAKU_CELL_KEY = "DANMAKU_CELL_KEY"
+let DANMAKU_GENERATION_KEY = "DANMAKU_GENERATION_KEY"
 
 //MARK: DanmakuFloatingTrack
 
@@ -198,15 +199,22 @@ class DanmakuFloatingTrack: NSObject, DanmakuTrack, CAAnimationDelegate {
     }
     
     func stop() {
-        cells.forEach {
-            $0.removeFromSuperview()
+        // Handed to the view like a danmaku that finished, so a reusable cell goes back to the pool instead of being
+        // dropped, and the next danmaku after a seek does not make a new one.
+        let stopped = cells
+        cells.removeAll()
+        stopped.forEach {
             #if os(macOS)
             $0.layer?.removeAllAnimations()
             #else
             $0.layer.removeAllAnimations()
             #endif
+            if let stopClosure = stopClosure {
+                stopClosure($0)
+            } else {
+                $0.removeFromSuperview()
+            }
         }
-        cells.removeAll()
     }
     
     func sync(_ danmaku: DanmakuCell, at progress: Float) {
@@ -244,7 +252,8 @@ class DanmakuFloatingTrack: NSObject, DanmakuTrack, CAAnimationDelegate {
     }
     
     func animationDidStop(_ anim: CAAnimation, finished flag: Bool) {
-        guard let danmaku = anim.value(forKey: DANMAKU_CELL_KEY) as? DanmakuCell else { return }
+        guard let danmaku = anim.value(forKey: DANMAKU_CELL_KEY) as? DanmakuCell,
+              anim.value(forKey: DANMAKU_GENERATION_KEY) as? Int == danmaku.shotGeneration else { return }
         danmaku.animationTime += (CFAbsoluteTimeGetCurrent() - danmaku.animationBeginTime) * Double(playingSpeed)
         if flag {
             var findCell: DanmakuCell?
@@ -286,6 +295,7 @@ class DanmakuFloatingTrack: NSObject, DanmakuTrack, CAAnimationDelegate {
         animation.isRemovedOnCompletion = false
         animation.fillMode = .forwards
         animation.setValue(danmaku, forKey: DANMAKU_CELL_KEY)
+        animation.setValue(danmaku.shotGeneration, forKey: DANMAKU_GENERATION_KEY)
         danmaku.layer?.add(animation, forKey: FLOATING_ANIMATION_KEY)
         #else
         animation.fromValue = NSNumber(value: Float(danmaku.layer.position.x))
@@ -293,6 +303,7 @@ class DanmakuFloatingTrack: NSObject, DanmakuTrack, CAAnimationDelegate {
         animation.isRemovedOnCompletion = false
         animation.fillMode = .forwards
         animation.setValue(danmaku, forKey: DANMAKU_CELL_KEY)
+        animation.setValue(danmaku.shotGeneration, forKey: DANMAKU_GENERATION_KEY)
         danmaku.layer.add(animation, forKey: FLOATING_ANIMATION_KEY)
         #endif
     }
@@ -406,15 +417,22 @@ class DanmakuVerticalTrack: NSObject, DanmakuTrack, CAAnimationDelegate {
     }
     
     func stop() {
-        cells.forEach {
-            $0.removeFromSuperview()
+        // Handed to the view like a danmaku that finished, so a reusable cell goes back to the pool instead of being
+        // dropped, and the next danmaku after a seek does not make a new one.
+        let stopped = cells
+        cells.removeAll()
+        stopped.forEach {
             #if os(macOS)
             $0.layer?.removeAllAnimations()
             #else
             $0.layer.removeAllAnimations()
             #endif
+            if let stopClosure = stopClosure {
+                stopClosure($0)
+            } else {
+                $0.removeFromSuperview()
+            }
         }
-        cells.removeAll()
     }
     
     func sync(_ danmaku: DanmakuCell, at progress: Float) {
@@ -447,7 +465,8 @@ class DanmakuVerticalTrack: NSObject, DanmakuTrack, CAAnimationDelegate {
     }
     
     func animationDidStop(_ anim: CAAnimation, finished flag: Bool) {
-        guard let danmaku = anim.value(forKey: DANMAKU_CELL_KEY) as? DanmakuCell else { return }
+        guard let danmaku = anim.value(forKey: DANMAKU_CELL_KEY) as? DanmakuCell,
+              anim.value(forKey: DANMAKU_GENERATION_KEY) as? Int == danmaku.shotGeneration else { return }
         danmaku.animationTime += (CFAbsoluteTimeGetCurrent() - danmaku.animationBeginTime) * Double(playingSpeed)
         if flag {
             var findCell: DanmakuCell?
@@ -467,6 +486,7 @@ class DanmakuVerticalTrack: NSObject, DanmakuTrack, CAAnimationDelegate {
                 #else
                 danmaku.layer.removeAllAnimations()
                 danmaku.frame.origin.x = MAX_FLOAT_X
+                danmaku.leaveTrack()
                 stopClosure?(cell)
                 #endif
             }
@@ -494,6 +514,7 @@ class DanmakuVerticalTrack: NSObject, DanmakuTrack, CAAnimationDelegate {
         animation.isRemovedOnCompletion = false
         animation.fillMode = .forwards
         animation.setValue(danmaku, forKey: DANMAKU_CELL_KEY)
+        animation.setValue(danmaku.shotGeneration, forKey: DANMAKU_GENERATION_KEY)
         #if os(macOS)
         danmaku.layer?.add(animation, forKey: TOP_ANIMATION_KEY)
         #else

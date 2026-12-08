@@ -207,6 +207,9 @@ public class DanmakuView: PlatformView {
             assert(newValue > 0, "Danmaku playing speed must be over 0.")
         }
         didSet {
+            // Restarting every danmaku on the same value would restart a top or bottom one's timer, which then never
+            // ends when the speed is set again and again.
+            guard playingSpeed != oldValue else { return }
             // Apply iOS behavior on all platforms: pause -> update -> short delay -> play
             // This ensures existing on-screen danmaku recompute durations with the new speed.
             update {
@@ -226,7 +229,16 @@ public class DanmakuView: PlatformView {
         }
     }
     
-    private var danmakuPool: [String: [DanmakuCell]] = [:]
+    private var danmakuPool: [ObjectIdentifier: [DanmakuCell]] = [:]
+
+    /// The most cells of one class kept for reuse; more are removed from the view.
+    private let maxPooledCells = 128
+
+    /// Raised by every play, pause and stop, so the resume that `update(_:)` schedules is dropped when any of them
+    /// comes first.
+    private var statusGeneration = 0
+
+    private var lastLayoutSize: CGSize = .zero
     
     private var floatingTracks: [DanmakuTrack] = []
     
@@ -269,11 +281,16 @@ public class DanmakuView: PlatformView {
     
     public override func layout() {
         super.layout()
+        guard bounds.size != lastLayoutSize else { return }
+        lastLayoutSize = bounds.size
         recalculateTracks()
     }
 #else
     public override func layoutSubviews() {
         super.layoutSubviews()
+        // Layout passes come for many reasons (a subview added, say); the tracks change only with the size.
+        guard bounds.size != lastLayoutSize else { return }
+        lastLayoutSize = bounds.size
         recalculateTracks()
     }
 #endif
@@ -396,21 +413,19 @@ public extension DanmakuView {
             guard !bottomTracks.isEmpty else { return }
         }
         
-        guard let cell = obtainCell(with: danmaku) else { return }
-        
+        // The track first: in a busy stretch most danmaku find no room, and need no cell.
         let shootTrack: DanmakuTrack
         if isOverlap {
             shootTrack = findLeastNumberDanmakuTrack(for: danmaku)
         } else {
             guard let t = findSuitableTrack(for: danmaku) else {
                 delegate?.danmakuView(self, noSpaceShoot: danmaku)
-                if enableCellReusable {
-                    appendCellToPool(cell)
-                }
                 return
             }
             shootTrack = t
         }
+
+        guard let cell = obtainCell(with: danmaku) else { return }
         
         if cell.superview == nil {
             addSubview(cell)
@@ -450,6 +465,7 @@ public extension DanmakuView {
     
     
     func play() {
+        statusGeneration &+= 1
         guard status != .play else { return }
         floatingTracks.forEach {
             $0.play()
@@ -464,6 +480,7 @@ public extension DanmakuView {
     }
     
     func pause() {
+        statusGeneration &+= 1
         guard status != .pause else { return }
         floatingTracks.forEach {
             $0.pause()
@@ -478,6 +495,7 @@ public extension DanmakuView {
     }
     
     func stop() {
+        statusGeneration &+= 1
         guard status != .stop else { return }
         floatingTracks.forEach {
             $0.stop()
@@ -545,8 +563,6 @@ public extension DanmakuView {
             guard enableBottomDanmaku else { return }
             guard !bottomTracks.isEmpty else { return }
         }
-        guard let cell = obtainCell(with: danmaku) else { return }
-        
         let syncTrack: DanmakuTrack
         if isOverlap {
             syncTrack = findLeastNumberDanmakuTrack(for: danmaku)
@@ -557,6 +573,8 @@ public extension DanmakuView {
             }
             syncTrack = t
         }
+
+        guard let cell = obtainCell(with: danmaku) else { return }
         
         if cell.superview == nil {
             addSubview(cell)
@@ -585,9 +603,15 @@ public extension DanmakuView {
     /// E.g.This method will be used when you change the displayTime property in the cellModel.
     /// - Parameter closure: update closure
     func update(_ closure: () -> Void) {
+        // Resumed only if it was playing: a paused view would otherwise start moving its danmaku while the video
+        // stays paused. And not if it was played, paused or stopped again in the meantime.
+        let wasPlaying = status == .play
         pause()
         closure()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
+        guard wasPlaying else { return }
+        let generation = statusGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) { [weak self] in
+            guard let self = self, self.statusGeneration == generation else { return }
             self.play()
         }
     }
@@ -763,28 +787,22 @@ private extension DanmakuView {
         
         let frame = CGRect(x: bounds.width, y: 0, width: danmaku.size.width, height: danmaku.size.height)
         if cell == nil {
-            guard let cls = NSClassFromString(NSStringFromClass(danmaku.cellClass)) as? DanmakuCell.Type else {
-                assert(false, "Launched Danmaku must inherit from DanmakuCell!")
-                return nil
-            }
-            cell = cls.init(frame: frame)
+            cell = danmaku.cellClass.init(frame: frame)
             cell?.model = danmaku
-        } else {
-            cell?.frame = frame
-            cell?.model = danmaku
-            delegate?.danmakuView(self, dequeueReusable: cell!)
+        } else if let reused = cell {
+            reused.frame = frame
+            reused.model = danmaku
+            // Its picture went when it was pooled (`appendCellToPool`), so a top or bottom danmaku, on screen at once,
+            // shows nothing rather than the old text until the new one is drawn.
+            reused.isHidden = false
+            delegate?.danmakuView(self, dequeueReusable: reused)
         }
+        cell?.shotGeneration &+= 1
         return cell
     }
     
     func cellFromPool(_ danmaku: DanmakuCellModel) -> DanmakuCell? {
-        var cells = danmakuPool[NSStringFromClass(danmaku.cellClass)]
-        if cells == nil {
-            cells = []
-        }
-        let cell = (cells?.count ?? 0) > 0 ? cells?.removeFirst() : nil
-        danmakuPool[NSStringFromClass(danmaku.cellClass)] = cells
-        return cell
+        return danmakuPool[ObjectIdentifier(danmaku.cellClass)]?.popLast()
     }
     
 #if os(macOS)
@@ -803,7 +821,7 @@ private extension DanmakuView {
     
     private func locateDanmakuCell(at p: PlatformPoint) -> DanmakuCell? {
         for sub in subviews.reversed() {
-            guard let cell = sub as? DanmakuCell else { continue }
+            guard let cell = sub as? DanmakuCell, !cell.isHidden else { continue }
             let rf = cell.realFrame
             let rect = CGRect(x: rf.midX - cell.bounds.width / 2.0,
                               y: rf.midY - cell.bounds.height / 2.0,
@@ -817,16 +835,20 @@ private extension DanmakuView {
     }
     
     func appendCellToPool(_ cell: DanmakuCell) {
-        guard let cs = cell.model?.cellClass else {
+        let key = ObjectIdentifier(type(of: cell))
+        guard (danmakuPool[key]?.count ?? 0) < maxPooledCells else {
             cell.removeFromSuperview()
             return
         }
-        var array = danmakuPool[NSStringFromClass(cs)]
-        if array == nil {
-            array = []
-        }
-        array?.append(cell)
-        danmakuPool[NSStringFromClass(cs)] = array
+        // Kept in the view, hidden, so reusing it costs no subview change, and Core Animation skips it meanwhile. Its
+        // bitmap goes, so a full pool holds no pictures (an extended-range one is 8 bytes a pixel).
+        cell.isHidden = true
+#if os(macOS)
+        cell.layer?.contents = nil
+#else
+        cell.layer.contents = nil
+#endif
+        danmakuPool[key, default: []].append(cell)
     }
     
     func cellPlayingStop(_ cell: DanmakuCell) {
